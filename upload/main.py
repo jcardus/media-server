@@ -15,6 +15,8 @@ or the camera reports UPLOADFILEFAIL and re-POSTs every ~5 min.
 Files are stored under STORE_DIR/<imei>/<alarmLabel>/<filename> and served
 back over HTTP so the frontend can list and play an event's media.
 """
+import asyncio
+import threading
 import hashlib
 import json
 import logging
@@ -25,12 +27,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from aiohttp import web
+from archive import Archive, lock
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("upload")
 
 PORT = int(os.getenv("UPLOAD_PORT", "10005"))
 STORE_DIR = Path(os.getenv("STORE_DIR", "/data/attachments"))
+ARCHIVE = None
 MAX_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(256 * 1024 * 1024)))
 ALLOWED_EXT = {".mp4", ".h264", ".jpg", ".jpeg", ".png"}
 # Jimi dvr-upload contract: sign = md5(filename + timestamp + SECRET), lowercase
@@ -74,7 +78,8 @@ async def _write(path: Path, chunks) -> int:
                 tmp.unlink(missing_ok=True)
                 raise web.HTTPRequestEntityTooLarge(max_size=MAX_BYTES, actual_size=written)
             handle.write(chunk)
-    tmp.replace(path)
+    with lock(path):
+        tmp.replace(path)
     return written
 
 
@@ -103,6 +108,11 @@ def _dest(stored_name):
 
 
 def _merge_meta(folder: Path, data: dict, overwrite: bool) -> dict:
+    with lock(folder / ".meta.json"):
+        return _merge_meta_locked(folder, data, overwrite)
+
+
+def _merge_meta_locked(folder: Path, data: dict, overwrite: bool) -> dict:
     """Fold `data` into folder/.meta.json instead of replacing it.
 
     An event's metadata arrives from two independent sources in no
@@ -224,12 +234,17 @@ async def handle_upload(request: web.Request) -> web.Response:
         return _fail("extension not allowed", 400)
     dest = _dest(stored)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    pending.replace(dest)
+    with lock(dest):
+        pending.replace(dest)
     log.info("stored %s (%d bytes)", dest.relative_to(STORE_DIR).as_posix(), dest.stat().st_size)
     if fields.get("callbackBody"):
         meta = _callback_event_meta(fields["callbackBody"])
         if meta:
             _merge_meta(dest.parent, meta, overwrite=False)
+            if ARCHIVE:
+                await asyncio.to_thread(ARCHIVE.safe_sync, dest.parent / ".meta.json", True)
+    if ARCHIVE:
+        await asyncio.to_thread(ARCHIVE.safe_sync, dest, True)
     return _ok(name_field)
 
 
@@ -244,6 +259,8 @@ async def _handle_raw(request: web.Request) -> web.Response:
     dest.parent.mkdir(parents=True, exist_ok=True)
     size = await _write(dest, _iter_body(request))
     log.info("stored %s (%d bytes)", dest.relative_to(STORE_DIR), size)
+    if ARCHIVE:
+        await asyncio.to_thread(ARCHIVE.safe_sync, dest, True)
     return _ok(name)
 
 
@@ -251,18 +268,28 @@ async def handle_list(request: web.Request) -> web.Response:
     imei = sanitize(request.match_info["imei"])
     label = sanitize(request.match_info["label"]).lower()
     directory = STORE_DIR / imei / label
-    if not directory.is_dir():
-        return web.json_response({"files": []})
-    files = [
-        {
-            "name": entry.name,
-            "bytes": entry.stat().st_size,
-            "url": f"/attachments/{imei}/{label}/{entry.name}",
-        }
-        for entry in sorted(directory.iterdir())
-        if entry.is_file() and not entry.name.startswith(".") and not entry.name.endswith(".part")
-    ]
-    return web.json_response({"files": files})
+    archived = await asyncio.to_thread(ARCHIVE.objects, imei) if ARCHIVE else []
+    files = []
+    for entry in (sorted(directory.iterdir()) if directory.is_dir() else []):
+        if entry.name.startswith(".") or entry.name.endswith(".part"):
+            continue
+        try:
+            size = entry.stat().st_size
+        except FileNotFoundError:
+            continue
+        files.append({"name": entry.name, "bytes": size,
+                      "url": f"/attachments/{imei}/{label}/{entry.name}"})
+    merged = {f["name"]: f for f in files}
+    prefix = f"attachments/{imei}/{label}/"
+    for obj in archived:
+        if not obj["Key"].startswith(prefix):
+            continue
+        name = obj["Key"][len(prefix):]
+        if not name or "/" in name or name.startswith(".") or name.endswith(".part"):
+            continue
+        merged.setdefault(name, {"name": name, "bytes": obj["Size"],
+                                 "url": f"/attachments/{imei}/{label}/{name}"})
+    return web.json_response({"files": sorted(merged.values(), key=lambda f: f["name"])})
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:
@@ -270,6 +297,9 @@ async def handle_file(request: web.Request) -> web.StreamResponse:
     label = sanitize(request.match_info["label"]).lower()
     name = sanitize(request.match_info["name"])
     path = STORE_DIR / imei / label / name
+    url = await asyncio.to_thread(ARCHIVE.url, path) if ARCHIVE else None
+    if url:
+        raise web.HTTPFound(url)
     if not path.is_file():
         raise web.HTTPNotFound()
     return web.FileResponse(path)
@@ -314,6 +344,8 @@ async def handle_event_meta(request: web.Request) -> web.Response:
     folder = STORE_DIR / imei / identifier
     meta = {k: body[k] for k in ("type", "alarm", "level", "time", "kind") if body.get(k) is not None}
     meta = _merge_meta(folder, meta, overwrite=True)
+    if ARCHIVE:
+        await asyncio.to_thread(ARCHIVE.safe_sync, folder / ".meta.json", True)
     log.info("event meta %s/%s %s", imei, identifier, meta)
     resp = _ok(identifier)
     resp.force_close()
@@ -326,6 +358,12 @@ async def handle_events(request: web.Request) -> web.Response:
     historical alarm positions."""
     imei = sanitize(request.match_info["imei"])
     root = STORE_DIR / imei
+    archived = await asyncio.to_thread(ARCHIVE.objects, imei) if ARCHIVE else []
+    remote_files = {}
+    for obj in archived:
+        parts = obj["Key"].split("/")
+        if len(parts) == 4 and not parts[3].startswith(".") and not parts[3].endswith(".part"):
+            remote_files.setdefault(parts[2], set()).add(parts[3])
     events = []
     if root.is_dir():
         for entry in root.iterdir():
@@ -334,13 +372,14 @@ async def handle_events(request: web.Request) -> web.Response:
             files = [f for f in entry.iterdir()
                      if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".part")]
             meta_path = entry / ".meta.json"
-            if not files and not meta_path.is_file():
+            names = {f.name for f in files} | remote_files.pop(entry.name, set())
+            if not names and not meta_path.is_file():
                 continue
             event = {
                 "identifier": entry.name,
                 "time": _label_time_ms(entry.name),
-                "fileCount": len(files),
-                "hasVideo": any(f.suffix.lower() in (".mp4", ".h264") for f in files),
+                "fileCount": len(names),
+                "hasVideo": any(Path(name).suffix.lower() in (".mp4", ".h264") for name in names),
             }
             if meta_path.is_file():
                 try:
@@ -348,6 +387,10 @@ async def handle_events(request: web.Request) -> web.Response:
                 except Exception:
                     pass
             events.append(event)
+    for label, names in remote_files.items():
+        events.append({"identifier": label, "time": _label_time_ms(label),
+                       "fileCount": len(names),
+                       "hasVideo": any(Path(n).suffix.lower() in (".mp4", ".h264") for n in names)})
     events.sort(key=lambda e: e["time"] or 0, reverse=True)
     return web.json_response({"events": events})
 
@@ -372,8 +415,25 @@ async def cors(request: web.Request, handler):
     return response
 
 
+async def archive_lifecycle(app):
+    global ARCHIVE
+    bucket = os.getenv("ATTACHMENTS_S3_BUCKET")
+    if not bucket:
+        yield
+        return
+    ARCHIVE = Archive(STORE_DIR, bucket)
+    await asyncio.to_thread(ARCHIVE.restore_metadata)
+    worker = threading.Thread(target=ARCHIVE.run, daemon=True)
+    worker.start()
+    log.info("S3 attachment archive enabled bucket=%s", bucket)
+    yield
+    ARCHIVE.stop.set()
+    await asyncio.to_thread(worker.join)
+
+
 def build_app() -> web.Application:
     app = web.Application(client_max_size=MAX_BYTES + 1024 * 1024, middlewares=[cors])
+    app.cleanup_ctx.append(archive_lifecycle)
     app.router.add_post("/upload", handle_upload)
     app.router.add_post("/event", handle_event_meta)
     for pattern in ("/attachments/{imei}", "/attachments/{imei}/"):
@@ -387,7 +447,5 @@ def build_app() -> web.Application:
 
 if __name__ == "__main__":
     (STORE_DIR / "_pending").mkdir(parents=True, exist_ok=True)
-    for leftover in (STORE_DIR / "_pending").glob("*"):
-        leftover.unlink(missing_ok=True)
     log.info("attachment sink on :%d  store=%s", PORT, STORE_DIR)
     web.run_app(build_app(), host="0.0.0.0", port=PORT, print=None)
