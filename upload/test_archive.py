@@ -1,3 +1,5 @@
+import asyncio
+import threading
 import hashlib
 import json
 import os
@@ -19,6 +21,7 @@ class FakeS3:
         self.data = {}
         self.fail_put = False
         self.bad_verify = False
+        self.prefixes = []
 
     def head_object(self, Bucket, Key):
         if Key not in self.data:
@@ -36,6 +39,7 @@ class FakeS3:
         return self
 
     def paginate(self, Bucket, Prefix):
+        self.prefixes.append(Prefix)
         # Multiple pages exercise pagination and hidden metadata handling.
         for key, data in self.data.items():
             if key.startswith(Prefix):
@@ -98,6 +102,14 @@ class ArchiveTest(unittest.TestCase):
         self.archive.sync_file(self.path)
         self.assertFalse(self.path.exists())
 
+    def test_event_prefix_does_not_list_whole_camera_and_stays_current(self):
+        self.assertEqual([], self.archive.objects('123', 'abc'))
+        self.assertEqual(['attachments/123/abc/'], self.s3.prefixes)
+        self.archive.sync_file(self.path)
+        objects = self.archive.objects('123', 'abc')
+        self.assertEqual(['attachments/123/abc/clip.mp4'], [o['Key'] for o in objects])
+
+
 
 class RoutesTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -132,6 +144,33 @@ class RoutesTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get('/attachments/123/abc/clip.mp4', allow_redirects=False)
         self.assertEqual(302, response.status)
         self.assertEqual('https://example.com/signed', response.headers['Location'])
+
+    async def test_single_event_only_queries_its_s3_prefix(self):
+        response = await self.client.get('/attachments/123/abc')
+        self.assertEqual(200, response.status)
+        self.assertEqual(['attachments/123/abc/'], self.s3.prefixes)
+
+    async def test_blocked_scan_does_not_block_health_or_other_file_listings(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        def slow_scan(imei):
+            calls.append(imei)
+            started.set()
+            release.wait(5)
+            return '{"events": []}'
+        self.client.server.app[main.EVENT_LISTINGS].loader = slow_scan
+        pending = [asyncio.create_task(self.client.get('/attachments/123')) for _ in range(3)]
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            health = await asyncio.wait_for(self.client.get('/health'), 1)
+            self.assertEqual(200, health.status)
+            listing = await asyncio.wait_for(self.client.get('/attachments/123/abc'), 1)
+            self.assertEqual(200, listing.status)
+            self.assertEqual(['123'], calls)
+        finally:
+            release.set()
+            await asyncio.gather(*pending)
 
     async def test_raw_upload_is_archived_before_success(self):
         response = await self.client.post('/upload?filename=123456789012_abcdef12_1_00.jpg', data=b'image',
