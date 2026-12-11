@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from aiohttp import web
 from archive import Archive, lock
+from listings import EventListings
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("upload")
@@ -78,9 +79,13 @@ async def _write(path: Path, chunks) -> int:
                 tmp.unlink(missing_ok=True)
                 raise web.HTTPRequestEntityTooLarge(max_size=MAX_BYTES, actual_size=written)
             handle.write(chunk)
-    with lock(path):
-        tmp.replace(path)
+    await asyncio.to_thread(_finish_upload, tmp, path)
     return written
+
+
+def _finish_upload(source, destination):
+    with lock(destination):
+        source.replace(destination)
 
 
 async def _iter_part(part, size=64 * 1024):
@@ -136,7 +141,9 @@ def _merge_meta_locked(folder: Path, data: dict, overwrite: bool) -> dict:
         if overwrite or key not in meta:
             meta[key] = value
     folder.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(meta))
+    temporary = path.with_suffix(".json.part")
+    temporary.write_text(json.dumps(meta))
+    temporary.replace(path)
     return meta
 
 
@@ -234,17 +241,17 @@ async def handle_upload(request: web.Request) -> web.Response:
         return _fail("extension not allowed", 400)
     dest = _dest(stored)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with lock(dest):
-        pending.replace(dest)
+    await asyncio.to_thread(_finish_upload, pending, dest)
     log.info("stored %s (%d bytes)", dest.relative_to(STORE_DIR).as_posix(), dest.stat().st_size)
     if fields.get("callbackBody"):
         meta = _callback_event_meta(fields["callbackBody"])
         if meta:
-            _merge_meta(dest.parent, meta, overwrite=False)
+            await asyncio.to_thread(_merge_meta, dest.parent, meta, False)
             if ARCHIVE:
                 await asyncio.to_thread(ARCHIVE.safe_sync, dest.parent / ".meta.json", True)
     if ARCHIVE:
         await asyncio.to_thread(ARCHIVE.safe_sync, dest, True)
+    request.app[EVENT_LISTINGS].invalidate(dest.relative_to(STORE_DIR).parts[0])
     return _ok(name_field)
 
 
@@ -261,14 +268,19 @@ async def _handle_raw(request: web.Request) -> web.Response:
     log.info("stored %s (%d bytes)", dest.relative_to(STORE_DIR), size)
     if ARCHIVE:
         await asyncio.to_thread(ARCHIVE.safe_sync, dest, True)
+    request.app[EVENT_LISTINGS].invalidate(dest.relative_to(STORE_DIR).parts[0])
     return _ok(name)
 
 
 async def handle_list(request: web.Request) -> web.Response:
     imei = sanitize(request.match_info["imei"])
     label = sanitize(request.match_info["label"]).lower()
+    return web.json_response(await asyncio.to_thread(_list_files, imei, label))
+
+
+def _list_files(imei, label):
     directory = STORE_DIR / imei / label
-    archived = await asyncio.to_thread(ARCHIVE.objects, imei) if ARCHIVE else []
+    archived = ARCHIVE.objects(imei, label) if ARCHIVE else []
     files = []
     for entry in (sorted(directory.iterdir()) if directory.is_dir() else []):
         if entry.name.startswith(".") or entry.name.endswith(".part"):
@@ -289,7 +301,7 @@ async def handle_list(request: web.Request) -> web.Response:
             continue
         merged.setdefault(name, {"name": name, "bytes": obj["Size"],
                                  "url": f"/attachments/{imei}/{label}/{name}"})
-    return web.json_response({"files": sorted(merged.values(), key=lambda f: f["name"])})
+    return {"files": sorted(merged.values(), key=lambda f: f["name"])}
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:
@@ -343,7 +355,8 @@ async def handle_event_meta(request: web.Request) -> web.Response:
         return _fail("imei and identifier required", 400)
     folder = STORE_DIR / imei / identifier
     meta = {k: body[k] for k in ("type", "alarm", "level", "time", "kind") if body.get(k) is not None}
-    meta = _merge_meta(folder, meta, overwrite=True)
+    meta = await asyncio.to_thread(_merge_meta, folder, meta, True)
+    request.app[EVENT_LISTINGS].invalidate(imei)
     if ARCHIVE:
         await asyncio.to_thread(ARCHIVE.safe_sync, folder / ".meta.json", True)
     log.info("event meta %s/%s %s", imei, identifier, meta)
@@ -352,13 +365,9 @@ async def handle_event_meta(request: web.Request) -> web.Response:
     return resp
 
 
-async def handle_events(request: web.Request) -> web.Response:
-    """Every event folder we hold media for (or have metadata for), newest first
-    - the frontend uses this because this Traccar instance can't return
-    historical alarm positions."""
-    imei = sanitize(request.match_info["imei"])
+def _event_snapshot(imei):
     root = STORE_DIR / imei
-    archived = await asyncio.to_thread(ARCHIVE.objects, imei) if ARCHIVE else []
+    archived = ARCHIVE.objects(imei) if ARCHIVE else []
     remote_files = {}
     for obj in archived:
         parts = obj["Key"].split("/")
@@ -366,33 +375,54 @@ async def handle_events(request: web.Request) -> web.Response:
             remote_files.setdefault(parts[2], set()).add(parts[3])
     events = []
     if root.is_dir():
-        for entry in root.iterdir():
-            if not entry.is_dir() or entry.name.startswith("_"):
-                continue
-            files = [f for f in entry.iterdir()
-                     if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".part")]
-            meta_path = entry / ".meta.json"
-            names = {f.name for f in files} | remote_files.pop(entry.name, set())
-            if not names and not meta_path.is_file():
-                continue
-            event = {
-                "identifier": entry.name,
-                "time": _label_time_ms(entry.name),
-                "fileCount": len(names),
-                "hasVideo": any(Path(name).suffix.lower() in (".mp4", ".h264") for name in names),
-            }
-            if meta_path.is_file():
+        with os.scandir(root) as directories:
+            for entry in directories:
+                if not entry.is_dir(follow_symlinks=False) or entry.name.startswith("_"):
+                    continue
+                names = remote_files.pop(entry.name, set())
+                metadata = None
                 try:
-                    event.update({k: v for k, v in json.loads(meta_path.read_text()).items() if v is not None})
-                except Exception:
+                    with os.scandir(entry.path) as files:
+                        for file in files:
+                            if file.name == ".meta.json":
+                                metadata = file.path
+                            elif not file.name.startswith(".") and not file.name.endswith(".part") and file.is_file(follow_symlinks=False):
+                                names.add(file.name)
+                except FileNotFoundError:
                     pass
-            events.append(event)
+                if not names and metadata is None:
+                    continue
+                event = {"identifier": entry.name, "time": _label_time_ms(entry.name),
+                         "fileCount": len(names),
+                         "hasVideo": any(n.lower().endswith((".mp4", ".h264")) for n in names)}
+                if metadata:
+                    try:
+                        with open(metadata) as handle:
+                            event.update({k: v for k, v in json.load(handle).items() if v is not None})
+                    except (OSError, ValueError):
+                        pass
+                events.append(event)
     for label, names in remote_files.items():
         events.append({"identifier": label, "time": _label_time_ms(label),
                        "fileCount": len(names),
-                       "hasVideo": any(Path(n).suffix.lower() in (".mp4", ".h264") for n in names)})
+                       "hasVideo": any(n.lower().endswith((".mp4", ".h264")) for n in names)})
     events.sort(key=lambda e: e["time"] or 0, reverse=True)
-    return web.json_response({"events": events})
+    return json.dumps({"events": events})
+
+
+async def handle_events(request: web.Request) -> web.Response:
+    imei = sanitize(request.match_info["imei"])
+    body = await request.app[EVENT_LISTINGS].get(imei)
+    return web.Response(text=body, content_type="application/json")
+
+
+EVENT_LISTINGS = web.AppKey("event_listings", EventListings)
+
+
+async def listings_lifecycle(app):
+    app[EVENT_LISTINGS] = EventListings(_event_snapshot)
+    yield
+    await app[EVENT_LISTINGS].close()
 
 
 async def handle_health(_request: web.Request) -> web.Response:
@@ -434,6 +464,7 @@ async def archive_lifecycle(app):
 def build_app() -> web.Application:
     app = web.Application(client_max_size=MAX_BYTES + 1024 * 1024, middlewares=[cors])
     app.cleanup_ctx.append(archive_lifecycle)
+    app.cleanup_ctx.append(listings_lifecycle)
     app.router.add_post("/upload", handle_upload)
     app.router.add_post("/event", handle_event_meta)
     for pattern in ("/attachments/{imei}", "/attachments/{imei}/"):

@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
 from pathlib import Path
 
 import boto3
@@ -29,7 +30,9 @@ class Archive:
         self.client = client or boto3.client('s3', config=Config(
             signature_version='s3v4', connect_timeout=10, read_timeout=60, retries={'max_attempts': 3}))
         self.stop = threading.Event()
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.list_locks = [threading.Lock() for _ in range(256)]
+        self.workers = max(1, min(8, int(os.getenv("ATTACHMENTS_ARCHIVE_WORKERS", "1"))))
         self.metadata_synced = {}
         self.cache_lock = threading.Lock()
 
@@ -72,9 +75,11 @@ class Archive:
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
                 return
             with self.cache_lock:
-                cached = self.cache.get(key.split('/')[1])
-                if cached:
-                    cached[1][key] = {'Key': key, 'Size': before.st_size}
+                parts = key.split('/')
+                for scope in (parts[1], '/'.join(parts[1:3])):
+                    cached = self.cache.get(scope)
+                    if cached:
+                        cached[1][key] = {'Key': key, 'Size': before.st_size}
             # Event metadata remains available locally and is also backed up.
             if path.name != '.meta.json':
                 path.unlink()
@@ -89,7 +94,7 @@ class Archive:
             log.exception('archive retry pending: %s', path)
 
     def run(self):
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
             while not self.stop.is_set():
                 # executor.map is fed bounded batches to avoid queuing the entire volume.
                 batch = []
@@ -103,28 +108,39 @@ class Archive:
                             continue
                         batch.append(Path(folder) / name)
                         scanned += 1
-                        if len(batch) == 64:
+                        if len(batch) == self.workers * 4:
                             list(pool.map(self.safe_sync, batch))
                             batch = []
+                            self.stop.wait(0.05)
                 list(pool.map(self.safe_sync, batch))
                 log.info('archive scan complete files_checked=%d', scanned)
                 self.stop.wait(30)
 
-    def objects(self, imei):
-        with self.cache_lock:
-            cached = self.cache.get(imei)
-            if cached and time.monotonic() - cached[0] < 30:
-                return list(cached[1].values())
-        prefix = 'attachments/' + imei + '/'
-        objects = {obj['Key']: obj for page in self.client.get_paginator('list_objects_v2').paginate(
-            Bucket=self.bucket, Prefix=prefix) for obj in page.get('Contents', [])}
-        with self.cache_lock:
-            # Include files archived while this paginated listing was in flight.
-            cached = self.cache.get(imei)
-            if cached:
-                objects.update(cached[1])
-            self.cache[imei] = (time.monotonic(), objects)
-        return list(objects.values())
+    def objects(self, imei, label=None):
+        scope = imei if label is None else imei + '/' + label
+        ttl = 300 if label is None else 30
+        # Share one fetch for concurrent callers of the same S3 prefix.
+        with self.list_locks[hash(scope) % len(self.list_locks)]:
+            with self.cache_lock:
+                cached = self.cache.get(scope)
+                if cached and cached[0] > 0 and time.monotonic() - cached[0] < ttl:
+                    self.cache.move_to_end(scope)
+                    return list(cached[1].values())
+                self.cache.setdefault(scope, (0, {}))
+            prefix = 'attachments/' + scope + '/'
+            objects = {obj['Key']: {'Key': obj['Key'], 'Size': obj['Size']}
+                       for page in self.client.get_paginator('list_objects_v2').paginate(
+                           Bucket=self.bucket, Prefix=prefix) for obj in page.get('Contents', [])}
+            with self.cache_lock:
+                # Include uploads completed while the S3 listing was in flight.
+                cached = self.cache.get(scope)
+                if cached:
+                    objects.update(cached[1])
+                self.cache[scope] = (time.monotonic(), objects)
+                self.cache.move_to_end(scope)
+                while len(self.cache) > 256:
+                    self.cache.popitem(last=False)
+            return list(objects.values())
 
     def url(self, path):
         key = self.key(path)
