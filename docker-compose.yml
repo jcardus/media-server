@@ -72,9 +72,12 @@ services:
     environment:
       - UPLOAD_PORT=10005
       - STORE_DIR=/data/attachments
+      - ATTACHMENTS_S3_BUCKET=${FTP_S3_BUCKET}
+      - AWS_DEFAULT_REGION=${FTP_S3_REGION:-us-east-1}
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
     volumes:
-      # Event clips grow without bound; point ATTACHMENTS_DIR (in .env) at a
-      # dedicated volume in production.
+      # Local staging and event metadata. Verified media moves to S3 automatically.
       - ${ATTACHMENTS_DIR:-./attachments}:/data/attachments
     logging: *cloudwatch
 
